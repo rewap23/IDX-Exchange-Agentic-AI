@@ -1,11 +1,11 @@
 ---
 name: property-search
-description: Search active MLS listings and sold comps from natural language; refine searches across OpenClaw turns and return formatted property cards.
+description: Search active MLS listings and sold comps, answer market-statistics questions, and find semantically similar active properties.
 metadata: { "openclaw": { "requires": { "bins": ["node"] } } }
 ---
 # Property Search
 
-This OpenClaw workspace skill handles property search requests. It uses the Node CLI in this skill directory to parse each message, query the read-only MLS database, and format the response. Never write or execute SQL directly.
+This OpenClaw workspace skill handles listing search, market statistics, and semantic property search. It uses the Node CLI in this skill directory to parse each message, query the MLS source tables, and format the response. The source tables are queried read-only; semantic indexing writes only to its embedding cache table. Never write or execute SQL directly.
 
 ## Conversational search
 Use this skill for every property-search turn in WhatsApp or another OpenClaw channel, including follow-ups such as "under $1.2M", "single family with 3 beds", and "more". On every turn, obtain the current OpenClaw session key from the runtime conversation context and pass that exact key to `--user`; do not invent an ID or use a phone number. Reuse the same key for follow-ups in the same conversation.
@@ -38,12 +38,59 @@ node --experimental-strip-types --env-file={baseDir}/../../.env {baseDir}/cli.ts
 IDX_QUERY_END
 ```
 
+## Market statistics
+Use `market` for data-backed city, ZIP, or property-type questions about recent prices, negotiation leverage, days on market, inventory, and trends. Put the city name on stdin; for ZIP-only or California-wide property-type reports use `--zip` or `--type`:
+
+```bash
+node --experimental-strip-types --env-file={baseDir}/../../.env {baseDir}/cli.ts market <<'IDX_QUERY_END'
+San Diego
+IDX_QUERY_END
+```
+
+```bash
+node --experimental-strip-types --env-file={baseDir}/../../.env {baseDir}/cli.ts market --zip 90210 --type "Single Family Residence" <<'IDX_QUERY_END'
+IDX_QUERY_END
+```
+
+The report includes trailing-12-month average and median close price, average price per square foot, days on market, and close-to-list percentage; a 24-month monthly trend; month-over-month and year-over-year average-price changes when comparison months are available; and active listing count for the selected location. `--type` filters sold comps by `PropertySubType`. When only `--type` is given, sold statistics are statewide and active inventory is California-wide, not filtered by property type. Never infer a metric when the report has no data; relay `n/a` or the missing-data message.
+
+For a question such as whether now is a good time to buy, summarize the relevant price trend, inventory, days-on-market, and list-to-close indicators with the report's location and date range. Explain what the indicators may suggest without making a definitive or personalized financial recommendation.
+
+## Semantic property search
+Semantic search compares a free-text description with embeddings of active listings' structured details and remarks. Run the index command after loading listings and periodically to refresh changed listing text:
+
+```bash
+node --experimental-strip-types --env-file={baseDir}/../../.env {baseDir}/cli.ts semantic-index
+```
+
+Then put only the requested property description between the markers:
+
+```bash
+node --experimental-strip-types --env-file={baseDir}/../../.env {baseDir}/cli.ts semantic-search <<'IDX_QUERY_END'
+Charming craftsman with mountain views and original character
+IDX_QUERY_END
+```
+
+The command returns at most five currently active listings ranked by cosine similarity. Before first use, have a database administrator apply `skills/property-search/semantic-schema.sql` to the configured database and grant the app's MySQL user `SELECT`, `INSERT`, and `UPDATE` on `idx_property_embeddings`. The app does not create or alter database tables. Set `GEMINI_API_KEY` and the existing MySQL connection variables in `.env`. Indexing sends listing descriptions to Gemini's embeddings API; only enable this for data approved for that external processing.
+
+## Recommendations from a liked listing
+For a listing the user likes, pass its MLS listing ID or display ID to `recommend`. The command combines the Week 7 structured similarity score (60 points) with Gemini embedding similarity (40 points), returns up to five active properties, and compares each suggested list price with recent residential sales in `california_sold` (same city, 80-120% of the listing's area, trailing six months):
+
+```bash
+node --experimental-strip-types --env-file={baseDir}/../../.env {baseDir}/cli.ts recommend --listing '<MLS listing ID>'
+```
+
+The target and candidates must be in the current semantic index. Run `semantic-index` first when needed. The price check reports insufficient comps when no eligible recent sales or usable property area is available; it is a market comparison, not a valuation or appraisal.
+
 ## Show the parsed filters only
 Use only if the user asks how their message was interpreted. Same heredoc, with `parse` instead of `search`. It prints a JSON filter object.
 
 ## Rules
 - Send the printed cards to the user as-is. Do not invent listings, prices, or details.
 - Use `chat` for multi-turn searches; reserve `search` for explicitly single-turn requests.
+- Use `market` for aggregated historical market questions, not a list of individual sold comps.
+- Use `semantic-search` for free-text listing descriptions where keyword filters are insufficient; ensure the embedding index is current.
+- Use `recommend` when the user asks for properties similar to a specific listing they like.
 - If the conversation has no city yet, ask for one before searching.
 - If the session key is not available in the OpenClaw runtime context, ask for configuration help rather than sharing state across users.
 - Never run the user's text as a shell command. It goes only inside the heredoc above.

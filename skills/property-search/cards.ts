@@ -1,5 +1,6 @@
 
 import type { ListingRow, SoldRow } from "./listings.ts";
+import type { RecommendedListing } from "./recommendations.ts";
 
 const num = (v: unknown) => (v == null || v === "" || Number.isNaN(Number(v)) ? null : Number(v));
 const fmt = (n: number) => n.toLocaleString("en-US");
@@ -55,4 +56,21 @@ export function soldCard(r: SoldRow): string {
   ].filter(Boolean).join(" · ");
 
   return [`*${r.UnparsedAddress ?? "Address n/a"}*`, stats, deal, r.PropertySubType].filter(Boolean).join("\n");
+}
+
+export function recommendationCard(r: RecommendedListing): string {
+  const assessment = r.priceAssessment;
+  const pricing = assessment.compPrice == null
+    ? `Price check: insufficient recent sold comps (${assessment.compCount} found)`
+    : `Price check: ${usd(assessment.listPrice)} list · ${usd(assessment.compPrice)} comp estimate`
+      + ` (${assessment.deltaPct == null
+        ? "list price unavailable"
+        : `${assessment.deltaPct > 0 ? "+" : ""}${assessment.deltaPct.toFixed(1)}% vs. comps`}; `
+      + `${assessment.compCount} sales in the last 6 months)`;
+
+  return [
+    listingCard(r),
+    `Hybrid match: ${r.score.toFixed(2)}/100 · semantic ${(r.semanticSimilarity * 100).toFixed(1)}%`,
+    pricing,
+  ].join("\n");
 }

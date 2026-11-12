@@ -87,8 +87,8 @@ export async function getSoldComps(
             ListAgentFullName, ListOfficeName, BuyerOfficeName
      FROM california_sold
      WHERE City = ? AND PropertyType = 'Residential'
-       AND CloseDate >= DATE_FORMAT(DATE_SUB(?, INTERVAL ${m} MONTH), '%Y-%m-%d')
+       AND CloseDate >= DATE_FORMAT(DATE_SUB(?, INTERVAL ? MONTH), '%Y-%m-%d')
        AND CloseDate <= ?
      ORDER BY CloseDate DESC
-     LIMIT ${MAX_ROWS}`, [city, asOf, asOf]);
+     LIMIT ${MAX_ROWS}`, [city, asOf, m, asOf]);
 }
