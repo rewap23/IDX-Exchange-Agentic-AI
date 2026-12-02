@@ -18,3 +18,7 @@ openclaw/
 
 # licensed/internal RAG sources + MLS-derived summaries: never push (repo is public)
 skills/real-estate-rag/sources/private/
+
+# other 
+.vscode/
+.DS_Store
