@@ -2,8 +2,11 @@
 name: property-search
 description: Search active MLS listings and sold comps, answer market-statistics questions, and find semantically similar active properties.
 metadata: { "openclaw": { "requires": { "bins": ["node"] } } }
+disable-model-invocation: true
 ---
 # Property Search
+
+> Normal chat traffic reaches these commands through the `idx-assistant` orchestrator (Week 9). This skill is hidden from automatic selection; invoke it explicitly as `$property-search` for single-command debugging or admin tasks such as `semantic-index`.
 
 This OpenClaw workspace skill handles listing search, market statistics, and semantic property search. It uses the Node CLI in this skill directory to parse each message, query the MLS source tables, and format the response. The source tables are queried read-only; semantic indexing writes only to its embedding cache table. Never write or execute SQL directly.
 
@@ -57,11 +60,14 @@ The report includes trailing-12-month average and median close price, average pr
 For a question such as whether now is a good time to buy, summarize the relevant price trend, inventory, days-on-market, and list-to-close indicators with the report's location and date range. Explain what the indicators may suggest without making a definitive or personalized financial recommendation.
 
 ## Semantic property search
-Semantic search compares a free-text description with embeddings of active listings' structured details and remarks. Run the index command after loading listings and periodically to refresh changed listing text:
+Semantic search compares a free-text description with embeddings of active listings' structured details and remarks. Run the index command after loading listings and periodically to refresh changed listing text. Only new or changed listings are re-embedded. Always dry-run first to see the cost; embedding every active listing (~55k) costs about $3, so scope by city and/or cap the count:
 
 ```bash
-node --experimental-strip-types --env-file={baseDir}/../../.env {baseDir}/cli.ts semantic-index
+node --experimental-strip-types --env-file={baseDir}/../../.env {baseDir}/cli.ts semantic-index --cities 'Irvine,Pasadena,Newport Beach' --dry-run
+node --experimental-strip-types --env-file={baseDir}/../../.env {baseDir}/cli.ts semantic-index --cities 'Irvine,Pasadena,Newport Beach' --limit 2000
 ```
+
+Add `--user '<session-key>'` to `semantic-search` to remember its results so a follow-up recommendation can use them.
 
 Then put only the requested property description between the markers:
 
@@ -78,9 +84,11 @@ For a listing the user likes, pass its MLS listing ID or display ID to `recommen
 
 ```bash
 node --experimental-strip-types --env-file={baseDir}/../../.env {baseDir}/cli.ts recommend --listing '<MLS listing ID>'
+# or recommend from the Nth result previously shown in this conversation:
+node --experimental-strip-types --env-file={baseDir}/../../.env {baseDir}/cli.ts recommend --user '<current-openclaw-session-key>' --pick 2
 ```
 
-The target and candidates must be in the current semantic index. Run `semantic-index` first when needed. The price check reports insufficient comps when no eligible recent sales or usable property area is available; it is a market comparison, not a valuation or appraisal.
+If the liked listing is not in the semantic index yet, it is embedded on demand (one small Gemini call). Candidates come from the indexed listings, so index the cities you demo. The price check reports insufficient comps when no eligible recent sales or usable property area is available; it is a market comparison, not a valuation or appraisal.
 
 ## Show the parsed filters only
 Use only if the user asks how their message was interpreted. Same heredoc, with `parse` instead of `search`. It prints a JSON filter object.

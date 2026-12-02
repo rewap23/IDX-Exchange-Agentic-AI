@@ -1,3 +1,4 @@
+import "../../lib/env.ts"; // must stay first: loads .env before other modules read it
 import { parsePropertyQuery } from "./parser.ts";
 import type { PropertyFilters } from "./parser.ts";
 import { searchActiveListings, getSoldComps } from "./listings.ts";
@@ -5,7 +6,8 @@ import { getMarketReport } from "./market.ts";
 import { indexActiveListings, searchSimilarListings } from "./semantic.ts";
 import { recommendSimilarListings } from "./recommendations.ts";
 import { handlePropertySearchMessage } from "./conversation.ts";
-import { listingCard, recommendationCard, soldCard, usd } from "./cards.ts";
+import { formatMarketReport, listingCard, recommendationCard, soldCard, usd } from "./cards.ts";
+import { loadSession, saveSession, updateSession } from "./sessions.ts";
 import { closePool } from "./db.ts";
 
 const [cmd, ...args] = process.argv.slice(2);
@@ -71,41 +73,15 @@ async function main() {
       propertyType: flag("type"),
     };
     const report = await getMarketReport(filters, flag("as-of"));
-    const location = [
-      filters.city,
-      filters.zip ? `ZIP ${filters.zip}` : null,
-    ].filter(Boolean).join(" ") || "California";
-    const subject = [location, filters.propertyType].filter(Boolean).join(" · ");
-    const metric = (value: number | null, format: (n: number) => string) =>
-      value == null ? "n/a" : format(value);
-    console.log(`Market snapshot: ${subject} · trailing 12 months through ${report.asOf}`);
-    console.log(`Closed sales: ${report.summary.soldCount}`);
-    console.log(`Average close price: ${metric(report.summary.averageClosePrice, usd)}`);
-    console.log(`Median close price: ${metric(report.summary.medianClosePrice, usd)}`);
-    console.log(`Average price/sq ft: ${metric(report.summary.averagePricePerSqft, usd)}`);
-    console.log(`Average days on market: ${metric(report.summary.averageDaysOnMarket, n => `${n} days`)}`);
-    console.log(`List-to-close: ${metric(report.summary.listToClosePct, n => `${n}%`)}`);
-    console.log(`Active listings: ${report.activeListingCount} (${location === "California" ? "statewide, all types" : "location-wide"})`);
-    console.log("Monthly trend (most recent 24 months available):");
-    if (!report.monthlyTrend.length) {
-      console.log("No monthly sales found in this period.");
-    } else {
-      for (const month of report.monthlyTrend) {
-        console.log([
-          month.month,
-          `${month.sales} sales`,
-          `${metric(month.averagePrice, usd)} avg`,
-          `${metric(month.averagePricePerSqft, usd)}/sq ft`,
-          `${metric(month.averageDaysOnMarket, n => `${n} days`)} DOM`,
-          `${metric(month.listToClosePct, n => `${n}%`)} list-to-close`,
-        ].join(" · "));
-      }
-      console.log(`Latest month-over-month average price: ${metric(report.monthOverMonthChangePct, n => `${n.toFixed(1)}%`)}`);
-      console.log(`Latest year-over-year average price: ${metric(report.yearOverYearChangePct, n => `${n.toFixed(1)}%`)}`);
-    }
+    console.log(formatMarketReport(report));
   } else if (cmd === "semantic-index") {
-    const result = await indexActiveListings();
-    console.log(`Semantic index updated: ${result.indexed} listings embedded, ${result.unchanged} unchanged.`);
+    const cities = flag("cities")?.split(",").map(city => city.trim()).filter(Boolean);
+    const limit = flag("limit") != null ? Number(flag("limit")) : undefined;
+    const result = await indexActiveListings({ cities, limit, dryRun: args.includes("--dry-run") });
+    const cost = `~${result.estimatedTokens.toLocaleString("en-US")} tokens, est. $${result.estimatedCostUsd.toFixed(4)}`;
+    console.log(result.dryRun
+      ? `Dry run: ${result.indexed} listings would be embedded (${cost}); ${result.unchanged} already current.`
+      : `Semantic index updated: ${result.indexed} listings embedded (${cost}), ${result.unchanged} unchanged.`);
   } else if (cmd === "semantic-search") {
     const description = await readStdin();
     const results = await searchSimilarListings(description);
@@ -113,12 +89,32 @@ async function main() {
       console.log("No active listings have been indexed. Run semantic-index and try again.");
       return;
     }
+    const userId = flag("user");
+    if (userId) {
+      // Remember results so a follow-up like "show me similar to #2" can recommend from them.
+      await loadSession(userId);
+      updateSession(userId, { lastResults: results });
+      await saveSession(userId);
+    }
     console.log(`Top ${results.length} active listings by semantic similarity:\n`);
     console.log(results.map(row =>
       `${listingCard(row)}\nSimilarity: ${(row.similarity * 100).toFixed(1)}%`,
     ).join("\n\n"));
   } else if (cmd === "recommend") {
-    const listingId = flag("listing") ?? await readStdin();
+    let listingId = flag("listing");
+    const userId = flag("user");
+    if (!listingId && userId) {
+      const pick = Math.max(1, Number(flag("pick") ?? 1));
+      const last = (await loadSession(userId)).lastResults ?? [];
+      listingId = last[pick - 1]?.L_ListingID ?? undefined;
+      if (!listingId) {
+        console.log(last.length
+          ? `There are only ${last.length} results in this conversation; pick 1-${last.length}.`
+          : "There are no earlier results in this conversation. Search first, or give an MLS listing ID.");
+        return;
+      }
+    }
+    listingId ??= await readStdin();
     const results = await recommendSimilarListings(listingId, 5, flag("as-of"));
     if (!results.length) {
       console.log("No similar active listings are available in the semantic index.");
@@ -127,7 +123,7 @@ async function main() {
     console.log(`Top ${results.length} active listings similar to ${listingId.trim()}:`);
     console.log(results.map(recommendationCard).join("\n\n"));
   } else {
-    console.error("usage: node cli.ts parse | chat --user SESSION_ID | search [--page N] [--limit N] [--json] | comps [--months N] [--as-of YYYY-MM-DD] | market [--zip ZIP] [--type PROPERTY_SUBTYPE] [--as-of YYYY-MM-DD] | semantic-index | semantic-search | recommend --listing MLS_ID [--as-of YYYY-MM-DD]  (input on stdin)");
+    console.error("usage: node cli.ts parse | chat --user SESSION_ID | search [--page N] [--limit N] [--json] | comps [--months N] [--as-of YYYY-MM-DD] | market [--zip ZIP] [--type PROPERTY_SUBTYPE] [--as-of YYYY-MM-DD] | semantic-index [--cities 'A,B'] [--limit N] [--dry-run] | semantic-search [--user SESSION_ID] | recommend (--listing MLS_ID | --user SESSION_ID [--pick N]) [--as-of YYYY-MM-DD]  (input on stdin)");
     process.exitCode = 1;
   }
 }

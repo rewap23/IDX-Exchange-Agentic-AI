@@ -44,3 +44,8 @@ for (const [query, expected] of cases) {
     assert.deepEqual(parsePropertyQuery(query), { ...NONE, ...expected });
   });
 }
+
+test("city is recognized before a question mark or exclamation point", () => {
+  assert.equal(parsePropertyQuery("Is now a good time to buy in San Diego?").city, "San Diego");
+  assert.equal(parsePropertyQuery("Show me condos in Irvine!").city, "Irvine");
+});

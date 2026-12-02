@@ -44,7 +44,7 @@ const PRICE = new RegExp(
 const PRICE_REV = new RegExp(
   "\\$?\\s*(\\d[\\d,]*(?:\\.\\d+)?)\\s*" + SUFFIX + "\\s*(?:or less|or under|or below|and under|max)\\b", "i");
 
-const CITY = /\bin\s+([A-Za-z][A-Za-z'’\- ]*?)(?=\s+(?:with|and|that|which|for|no|without|having|has|where)\b|\s*[,.$\d]|\s*$)/i;
+const CITY = /\bin\s+([A-Za-z][A-Za-z'’\- ]*?)(?=\s+(?:with|and|that|which|for|no|without|having|has|where)\b|\s*[,.$\d?!;]|\s*$)/i;
 
 // order matters: "townhouse" must be checked before "house"
 const TYPES: [RegExp, string][] = [

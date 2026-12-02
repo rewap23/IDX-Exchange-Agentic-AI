@@ -2,10 +2,18 @@ import { createHash } from "node:crypto";
 import { query } from "./db.ts";
 import { clampInt, MAX_ROWS } from "./listings.ts";
 import type { ListingRow } from "./listings.ts";
+import {
+  EMBEDDING_MODEL,
+  PRICE_PER_MILLION,
+  cosineSimilarity,
+  embedTexts,
+  estimateTokens,
+} from "../../lib/gemini.ts";
 
-export const EMBEDDING_MODEL = "gemini-embedding-001";
+export { EMBEDDING_MODEL, cosineSimilarity };
 export const EMBEDDING_TABLE = "idx_property_embeddings";
-const INDEX_BATCH_SIZE = 50;
+// Small batches keep each Gemini request well under tier-1 rate limits.
+const INDEX_BATCH_SIZE = 20;
 
 interface IndexRow {
   id: number;
@@ -25,29 +33,25 @@ interface IndexRow {
   embedding_model: string | null;
 }
 
-function isEmbeddingItem(value: unknown): value is { values: number[] } {
-  if (!value || typeof value !== "object" || !("values" in value)) {
-    return false;
-  }
-  const item = value as { values: unknown };
-  return Array.isArray(item.values) && item.values.length > 0
-    && item.values.every((number: unknown) =>
-      typeof number === "number" && Number.isFinite(number));
-}
-
 export interface SemanticListing extends ListingRow {
   similarity: number;
+}
+
+export interface SemanticIndexOptions {
+  /** Only index active listings in these cities (exact match on L_City). */
+  cities?: string[];
+  /** Stop after embedding this many new/changed listings (cost cap). */
+  limit?: number;
+  /** Count what would be embedded and estimate the cost without calling Gemini. */
+  dryRun?: boolean;
 }
 
 export interface SemanticIndexResult {
   indexed: number;
   unchanged: number;
-}
-
-function apiKey(): string {
-  const key = process.env.GEMINI_API_KEY;
-  if (!key) throw new Error("GEMINI_API_KEY is required for semantic property search.");
-  return key;
+  estimatedTokens: number;
+  estimatedCostUsd: number;
+  dryRun: boolean;
 }
 
 export function buildListingText(row: Pick<
@@ -77,54 +81,51 @@ function hashText(text: string): string {
   return createHash("sha256").update(text).digest("hex");
 }
 
-async function createEmbeddings(inputs: string[]): Promise<number[][]> {
-  const response = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/${EMBEDDING_MODEL}:batchEmbedContents`,
-    {
-      method: "POST",
-      headers: {
-        "x-goog-api-key": apiKey(),
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        requests: inputs.map(text => ({
-          model: `models/${EMBEDDING_MODEL}`,
-          content: { parts: [{ text }] },
-        })),
-      }),
-    },
-  );
-  if (!response.ok) {
-    throw new Error(`Gemini embeddings request failed with HTTP ${response.status}.`);
-  }
+const INDEX_COLUMNS = `p.id, p.L_ListingID, p.L_DisplayId, p.L_Address, p.L_City, p.L_Zip,
+       p.L_Type_, p.L_Keyword2, p.LM_Dec_3, p.LM_Int2_3, p.L_SystemPrice,
+       p.YearBuilt, p.L_Remarks, e.content_hash, e.model AS embedding_model`;
 
-  const payload: unknown = await response.json();
-  if (!payload || typeof payload !== "object" || !("embeddings" in payload)
-      || !Array.isArray(payload.embeddings)) {
-    throw new Error("Gemini returned an invalid embeddings response.");
-  }
-  const data = (payload.embeddings as unknown[]).filter(isEmbeddingItem);
-  if (data.length !== inputs.length) {
-    throw new Error("Gemini returned an incomplete or invalid embeddings response.");
-  }
-  return data.map(item => item.values);
+async function upsertEmbeddings(
+  items: Array<{ row: IndexRow; hash: string }>,
+  embeddings: number[][],
+): Promise<void> {
+  const values: (string | number)[] = [];
+  items.forEach((item, i) => {
+    values.push(item.row.id, item.row.L_ListingID!, item.hash, EMBEDDING_MODEL,
+      JSON.stringify(embeddings[i]));
+  });
+  const placeholders = items.map(() => "(?, ?, ?, ?, ?)").join(", ");
+  await query(
+    `INSERT INTO ${EMBEDDING_TABLE}
+       (listing_id, source_listing_id, content_hash, model, embedding)
+     VALUES ${placeholders}
+     ON DUPLICATE KEY UPDATE source_listing_id = VALUES(source_listing_id),
+       content_hash = VALUES(content_hash), model = VALUES(model),
+       embedding = VALUES(embedding)`,
+    values,
+  );
 }
 
-export async function indexActiveListings(): Promise<SemanticIndexResult> {
+export async function indexActiveListings(
+  options: SemanticIndexOptions = {},
+): Promise<SemanticIndexResult> {
+  const cities = (options.cities ?? []).map(city => city.trim()).filter(Boolean);
+  const limit = options.limit != null ? Math.max(0, Math.trunc(options.limit)) : Infinity;
+  const cityClause = cities.length
+    ? ` AND p.L_City IN (${cities.map(() => "?").join(", ")})` : "";
   let cursor = 0;
   let indexed = 0;
   let unchanged = 0;
+  let estimatedTokens = 0;
 
-  while (true) {
+  while (indexed < limit) {
     const rows = await query<IndexRow>(
-      `SELECT p.id, p.L_ListingID, p.L_DisplayId, p.L_Address, p.L_City, p.L_Zip,
-              p.L_Type_, p.L_Keyword2, p.LM_Dec_3, p.LM_Int2_3, p.L_SystemPrice,
-              p.YearBuilt, p.L_Remarks, e.content_hash, e.model AS embedding_model
+      `SELECT ${INDEX_COLUMNS}
        FROM rets_property AS p
        LEFT JOIN ${EMBEDDING_TABLE} AS e ON e.listing_id = p.id
-       WHERE p.L_Status = 'Active' AND p.L_ListingID IS NOT NULL AND p.id > ?
+       WHERE p.L_Status = 'Active' AND p.L_ListingID IS NOT NULL AND p.id > ?${cityClause}
        ORDER BY p.id LIMIT ?`,
-      [cursor, INDEX_BATCH_SIZE],
+      [cursor, ...cities, INDEX_BATCH_SIZE],
     );
     if (!rows.length) break;
     cursor = rows.at(-1)!.id;
@@ -135,49 +136,48 @@ export async function indexActiveListings(): Promise<SemanticIndexResult> {
     }).filter(item =>
       item.hash !== item.row.content_hash || item.row.embedding_model !== EMBEDDING_MODEL);
     unchanged += rows.length - changed.length;
-    if (!changed.length) continue;
+    const batch = changed.slice(0, Math.max(0, limit - indexed));
+    if (!batch.length) continue;
 
-    const embeddings = await createEmbeddings(changed.map(item => item.text));
-    const values: (string | number)[] = [];
-    for (let i = 0; i < changed.length; i++) {
-      const item = changed[i]!;
-      values.push(item.row.id, item.row.L_ListingID!, item.hash, EMBEDDING_MODEL,
-        JSON.stringify(embeddings[i]));
+    estimatedTokens += batch.reduce((sum, item) => sum + estimateTokens(item.text), 0);
+    if (!options.dryRun) {
+      const embeddings = await embedTexts(batch.map(item => item.text));
+      await upsertEmbeddings(batch, embeddings);
     }
-    const placeholders = changed.map(() => "(?, ?, ?, ?, ?)").join(", ");
-    await query(
-      `INSERT INTO ${EMBEDDING_TABLE}
-         (listing_id, source_listing_id, content_hash, model, embedding)
-       VALUES ${placeholders}
-       ON DUPLICATE KEY UPDATE source_listing_id = VALUES(source_listing_id),
-         content_hash = VALUES(content_hash), model = VALUES(model),
-         embedding = VALUES(embedding)`,
-      values,
-    );
-    indexed += changed.length;
+    indexed += batch.length;
   }
-  return { indexed, unchanged };
+  return {
+    indexed,
+    unchanged,
+    estimatedTokens,
+    estimatedCostUsd: Number(
+      ((estimatedTokens / 1_000_000) * PRICE_PER_MILLION.embeddingInput).toFixed(4)),
+    dryRun: Boolean(options.dryRun),
+  };
 }
 
-export function cosineSimilarity(a: number[], b: number[]): number {
-  if (!a.length || a.length !== b.length) {
-    throw new Error("Embedding vectors must have the same non-zero dimension.");
-  }
-  let dot = 0;
-  let normA = 0;
-  let normB = 0;
-  for (let i = 0; i < a.length; i++) {
-    const left = a[i]!;
-    const right = b[i]!;
-    if (!Number.isFinite(left) || !Number.isFinite(right)) {
-      throw new Error("Embedding vectors must contain only finite numbers.");
-    }
-    dot += left * right;
-    normA += left * left;
-    normB += right * right;
-  }
-  if (normA === 0 || normB === 0) throw new Error("Embedding vectors cannot be zero vectors.");
-  return dot / (Math.sqrt(normA) * Math.sqrt(normB));
+/**
+ * Ensure one active listing is in the semantic index, embedding it on demand
+ * (one small Gemini call). Lets recommendations start from any search result.
+ */
+export async function ensureListingIndexed(identifier: string): Promise<boolean> {
+  const [row] = await query<IndexRow>(
+    `SELECT ${INDEX_COLUMNS}
+     FROM rets_property AS p
+     LEFT JOIN ${EMBEDDING_TABLE} AS e ON e.listing_id = p.id
+     WHERE p.L_Status = 'Active' AND p.L_ListingID IS NOT NULL
+       AND (p.L_ListingID = ? OR p.L_DisplayId = ?)
+     ORDER BY CASE WHEN p.L_ListingID = ? THEN 0 ELSE 1 END, p.id
+     LIMIT 1`,
+    [identifier, identifier, identifier],
+  );
+  if (!row) return false;
+  const text = buildListingText(row);
+  const hash = hashText(text);
+  if (hash === row.content_hash && row.embedding_model === EMBEDDING_MODEL) return true;
+  const embeddings = await embedTexts([text]);
+  await upsertEmbeddings([{ row, hash }], embeddings);
+  return true;
 }
 
 export function rankSimilarListings<T extends { id: number; embedding: number[] }>(
@@ -198,7 +198,7 @@ export async function searchSimilarListings(
 ): Promise<SemanticListing[]> {
   const input = text.trim().replace(/\s+/g, " ").slice(0, 8_000);
   if (!input) throw new Error("Describe the kind of property you want to find.");
-  const queryEmbedding = (await createEmbeddings([input]))[0]!;
+  const queryEmbedding = (await embedTexts([input]))[0]!;
   const limit = clampInt(topK, 1, 5);
   let results: Array<{ id: number; listing: SemanticListing }> = [];
   let cursor = 0;

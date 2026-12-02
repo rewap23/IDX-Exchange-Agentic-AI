@@ -8,15 +8,18 @@ The database can't read this search It only understands structured filters: L_Ci
 ## How OpenClaw Uses This Parser
 ```mermaid
 flowchart LR
-    U[User asks to find listings] --> OC[OpenClaw selects mls_search]
+    U[User asks to find listings] --> OC[OpenClaw selects property-search]
     OC --> MLS[MLS search CLI]
     MLS --> P[Parser module converts message to filters]
     P --> DB[(MLS database)]
     DB --> MLS
     MLS --> Cards[Formatted listing cards]
     Cards --> U
-    D[User explicitly asks to inspect/test parsing] --> Debug[OpenClaw selects property_search_parser]
+    D[User explicitly asks to inspect/test parsing] --> Debug[OpenClaw selects property-search]
     Debug --> P
 ```
 
-`property_search_parser` is also imported by the MLS CLI as an implementation module. For requests to find, browse, or filter listings, select `mls_search`; use the parser skill only for explicit parsing/debug requests.
+`property-search` is a workspace skill discovered by OpenClaw from `skills/property-search/SKILL.md`. The Node CLI is its query implementation; the skill should be selected for any request to find or refine listings.
+
+## Multi-turn searches
+Use the `chat` CLI command for conversational searches. The skill passes the current OpenClaw session key as `--user` on every turn; the CLI merges parsed filters with that session's saved search. State is stored separately under `~/.openclaw/idx-intern/sessions` by default. “More” requests the next result page, and “start over” clears that session's search.

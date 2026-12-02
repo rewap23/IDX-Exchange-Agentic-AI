@@ -1,5 +1,10 @@
 import { query } from "./db.ts";
-import { EMBEDDING_MODEL, EMBEDDING_TABLE, cosineSimilarity } from "./semantic.ts";
+import {
+  EMBEDDING_MODEL,
+  EMBEDDING_TABLE,
+  cosineSimilarity,
+  ensureListingIndexed,
+} from "./semantic.ts";
 import { clampInt } from "./listings.ts";
 import type { ListingRow } from "./listings.ts";
 
@@ -180,7 +185,7 @@ export async function recommendSimilarListings(
   if (!identifier) throw new Error("Provide the MLS listing ID to recommend similar homes.");
   if (!/^\d{4}-\d{2}-\d{2}$/.test(asOf)) throw new Error("asOf must be YYYY-MM-DD");
   const limit = clampInt(topK, 1, 5);
-  const [target] = await query<IndexedListing>(
+  const findTarget = async () => (await query<IndexedListing>(
     `SELECT p.id, p.L_ListingID, p.L_DisplayId, p.L_Address, p.L_City, p.L_Zip,
             p.L_SystemPrice AS price, p.L_Keyword2 AS beds, p.LM_Dec_3 AS baths,
             p.LM_Int2_3 AS sqft, p.L_Type_ AS type, p.L_Status AS status,
@@ -196,9 +201,12 @@ export async function recommendSimilarListings(
      ORDER BY CASE WHEN p.L_ListingID = ? THEN 0 ELSE 1 END, p.id
      LIMIT 1`,
     [EMBEDDING_MODEL, identifier, identifier, identifier],
-  );
+  ))[0];
+  let target = await findTarget();
+  // A liked listing from a normal search may not be indexed yet: embed just that one.
+  if (!target && await ensureListingIndexed(identifier)) target = await findTarget();
   if (!target) {
-    throw new Error(`No indexed active listing found for MLS ID "${identifier}". Run semantic-index if needed.`);
+    throw new Error(`No active listing found for MLS ID "${identifier}".`);
   }
 
   const targetEmbedding = parseEmbedding(target.embedding, target.id);

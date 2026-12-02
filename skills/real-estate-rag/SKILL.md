@@ -2,29 +2,50 @@
 name: real-estate-rag
 description: Answer real-estate terminology and MLS-schema questions from indexed reference documents.
 metadata: { "openclaw": { "requires": { "bins": ["node"] } } }
+disable-model-invocation: true
 ---
-# Real Estate RAG
+# Real Estate RAG (Week 8)
 
-Use this skill for questions about real-estate terms, MLS field definitions, or indexed market reports. It retrieves local source passages without requiring Gemini embeddings, a Gemini API key, or a database connection.
+Grounded answers about real-estate terms, MLS field definitions, and indexed market summaries. Normal chat traffic reaches this through the `idx-assistant` orchestrator (its `ragAgent`); invoke this skill directly (`$real-estate-rag`) only for debugging or rebuilding the index.
 
-Before the first question, build or refresh the local index:
+## Pipeline
+1. **Chunk** each source into 600-character windows with 100-character overlap (handbook `chunk_text`).
+2. **Embed** chunks with Gemini `gemini-embedding-001` (`RETRIEVAL_DOCUMENT`, 768 dims). The index is stored at `~/.openclaw/idx-intern/rag-index.json` (`IDX_RAG_INDEX_PATH` overrides it).
+3. **Retrieve** with hybrid ranking: BM25 keyword scores fused with embedding cosine similarity (reciprocal rank fusion), top 4. "What columns are in <table>?" returns every schema passage for that table.
+4. **Generate** with Gemini `gemini-2.5-flash-lite` (override with `IDX_GEMINI_MODEL`), instructed to answer only from the numbered passages, cite them as [n], and otherwise say "I don't have that in the indexed sources."
+
+Without `GEMINI_API_KEY`, indexing and retrieval fall back to keyword-only.
+
+## Indexed sources
+| Source | Location |
+|---|---|
+| Real Estate Data Analyst Primer (terminology: DOM, sale-to-list…) | `sources/private/real-estate-data-analyst-primer.txt` |
+| Trestle Property metadata (RESO field definitions) | `sources/private/trestle-property-metadata.txt` |
+| Week 5 market summaries | `sources/private/market-summaries/*.md` |
+| Handbook schema reference (IDX legacy field names) | `sources/private/*-field-definitions.md` |
+| Table DDL for `california_sold` / `rets_property` | parsed from the local `sql/*.sql` dumps |
+| IDX glossary of how this project computes metrics | `sources/market-terminology.md` |
+
+`sources/private/` is gitignored: the Primer and Trestle docs are licensed/internal and the summaries are derived from MLS data, while the GitHub repo is public. Recreate it on a new machine:
 
 ```bash
+venv/bin/python scripts/extract_rag_source.py ~/Downloads/Real_Estate_Data_Analys_Primer.pdf skills/real-estate-rag/sources/private/real-estate-data-analyst-primer.txt --title "Real Estate Data Analyst Primer"
+venv/bin/python scripts/extract_rag_source.py ~/Downloads/"Trestle Property MetaData.pdf" skills/real-estate-rag/sources/private/trestle-property-metadata.txt --title "Trestle Property resource metadata (RESO field definitions)"
+node --experimental-strip-types {baseDir}/cli.ts rag-market-summaries --cities "Irvine,Pasadena,Newport Beach,San Diego,Los Angeles"
 node --experimental-strip-types {baseDir}/cli.ts rag-index
 ```
 
-For each question, pass only the question on standard input:
+Rebuilding the index embeds ~290 chunks (~43k tokens, under $0.01).
+
+## Commands
+Grounded answer with sources (what the orchestrator uses):
 
 ```bash
-node --experimental-strip-types {baseDir}/cli.ts rag-search <<'IDX_RAG_QUERY_END'
+node --experimental-strip-types {baseDir}/cli.ts rag-answer <<'IDX_RAG_QUERY_END'
 <user question>
 IDX_RAG_QUERY_END
 ```
 
-The command returns JSON containing matching passages and their source paths. Answer using only those passages, cite the source path(s), and say when the retrieved sources do not contain enough information. Do not infer missing definitions, field mappings, or market statistics. When the user asks for all columns in a table, use all returned schema passages rather than only the first passage.
+Raw retrieved passages as JSON (debugging): same heredoc with `rag-search`. Add `--json` to `rag-answer` to see sources and token usage.
 
-The index includes the `california_sold` and `rets_property` table definitions from the repository SQL dumps, this skill's Markdown and text sources, and the market calculation definitions in the property-search implementation. Add approved Primer, Trestle metadata, or Week 5 market-summary documents as `.md`, `.txt`, or `.csv` files under `{baseDir}/sources`, then rerun `rag-index`. Text exported from PDFs can also be added there.
-
-Gemini embeddings are deliberately not used by this skill. This keeps OpenClaw retrieval available while embedding support is unfinished; it does not change the separate Gemini-powered property similarity feature.
-
-Do not treat retrieved market summaries as current market data. For live market statistics, use the `property-search` skill's `market` command instead.
+Relay the answer as printed. Do not add definitions, field mappings, or statistics that are not in it. Market summaries are historical snapshots; live statistics come from the market agent.
